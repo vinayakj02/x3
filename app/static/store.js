@@ -83,10 +83,13 @@ const local = {
   listSessions() {
     const d = loadLocal();
     const sessions = d.sessions || [];
-    const solves = d.solves || [];
+    const counts = new Map();
+    for (const solve of d.solves || []) {
+      counts.set(solve.session_id, (counts.get(solve.session_id) || 0) + 1);
+    }
     return sessions.map((s) => ({
       ...s,
-      solve_count: solves.filter((v) => v.session_id === s.id).length,
+      solve_count: counts.get(s.id) || 0,
     }));
   },
 
@@ -224,12 +227,13 @@ function applyPending(session_id, rows) {
     (op) => op.kind === "session_clear" && op.client_id === session_id
   );
   let out = (clearIdx === -1 ? rows : []).filter((s) => !deletedSolves.has(s.id));
+  const outById = new Map(out.filter((s) => s.id).map((s) => [s.id, s]));
   ops.forEach((op, i) => {
     if (op.kind === "create" && op.session_id === session_id) {
       if (clearIdx !== -1 && i < clearIdx) return;
       if (deletedSolves.has(op.client_id)) return;
-      if (!out.some((s) => s.id === op.client_id)) {
-        out.push({
+      if (!outById.has(op.client_id)) {
+        const row = {
           id: op.client_id,
           session_id,
           scramble: op.scramble,
@@ -237,19 +241,22 @@ function applyPending(session_id, rows) {
           penalty: op.penalty,
           adjusted_ms: adjustedMs(op.time_ms, op.penalty),
           solved_at: op.solved_at,
-        });
+        };
+        out.push(row);
+        outById.set(row.id, row);
       }
     }
   });
   for (const op of ops) {
     if (op.kind === "patch") {
-      const row = out.find((s) => s.id === op.client_id);
+      const row = outById.get(op.client_id);
       if (row) {
         row.penalty = op.penalty;
         row.adjusted_ms = adjustedMs(row.time_ms, op.penalty);
       }
     } else if (op.kind === "delete") {
       out = out.filter((s) => s.id !== op.client_id);
+      outById.delete(op.client_id);
     }
   }
   return out;
@@ -298,33 +305,41 @@ function reconcileServerState(serverSessions, serverSolves) {
   }
 
   const sessions = [];
+  const sessionIndexById = new Map();
   for (const s of Array.isArray(serverSessions) ? serverSessions : []) {
     if (s.id && deletedSessions.has(s.id)) continue;
+    if (s.id) sessionIndexById.set(s.id, sessions.length);
     sessions.push(s);
   }
   for (const s of localSessions) {
     if (!s.id || deletedSessions.has(s.id)) continue;
     if (pendingRenameSessions.has(s.id)) {
       // A pending rename wins over the stale server name until the op flushes.
-      const idx = sessions.findIndex((existing) => existing.id === s.id);
+      const idx = sessionIndexById.get(s.id);
       if (idx >= 0) sessions[idx] = s;
-      else sessions.push(s);
+      else {
+        sessionIndexById.set(s.id, sessions.length);
+        sessions.push(s);
+      }
     } else if (
       pendingSessionIds.has(s.id) &&
-      !sessions.some((existing) => existing.id && existing.id === s.id)
+      !sessionIndexById.has(s.id)
     ) {
+      sessionIndexById.set(s.id, sessions.length);
       sessions.push(s);
     }
   }
 
   const solves = [];
+  const solveById = new Map();
   function addSolve(row) {
     if (row.id) {
-      const index = solves.findIndex((existing) => existing.id === row.id);
-      if (index >= 0) {
+      const index = solveById.get(row.id);
+      if (index !== undefined) {
         solves[index] = row;
         return;
       }
+      solveById.set(row.id, solves.length);
     }
     solves.push(row);
   }
@@ -348,7 +363,7 @@ function reconcileServerState(serverSessions, serverSolves) {
   for (const [id, op] of pendingCreates) {
     const pending = pendingBySolve.get(id);
     if (!pending || pending.kind === "delete" || deletedSolves.has(id)) continue;
-    if (solves.some((v) => v.id === id)) continue;
+    if (solveById.has(id)) continue;
     addSolve({
       id,
       session_id: op.session_id,
@@ -361,7 +376,8 @@ function reconcileServerState(serverSessions, serverSolves) {
   }
   for (const op of pendingBySolve.values()) {
     if (op.kind !== "patch") continue;
-    const row = solves.find((v) => v.id === op.client_id);
+    const index = solveById.get(op.client_id);
+    const row = index === undefined ? null : solves[index];
     if (row) {
       row.penalty = op.penalty;
       row.adjusted_ms = adjustedMs(row.time_ms, op.penalty);
@@ -653,11 +669,11 @@ async function mergeLocalToServer() {
   const serverSessions = await server.listSessions();
   const mergeMap = new Map();
   const localSessions = Array.isArray(d.sessions) ? d.sessions : [];
-  const unmatchedLocal = localSessions.filter(
-    (s) => s.id && !serverSessions.some((x) => x.id && x.id === s.id)
-  );
+  const serverSessionIds = new Set(serverSessions.map((s) => s.id).filter(Boolean));
+  const localSessionIds = new Set(localSessions.map((s) => s.id).filter(Boolean));
+  const unmatchedLocal = localSessions.filter((s) => s.id && !serverSessionIds.has(s.id));
   const unmatchedServer = serverSessions.filter(
-    (s) => s.id && !localSessions.some((x) => x.id && x.id === s.id)
+    (s) => s.id && !localSessionIds.has(s.id)
   );
   const localGroups = new Map();
   const serverGroups = new Map();
@@ -864,10 +880,9 @@ export const auth = {
 };
 
 async function loadServerState() {
-  const sessions = await server.listSessions();
-  const solves = [];
-  for (const s of sessions) {
-    solves.push(...(await server.listSolves(s.id)));
-  }
-  return { sessions, solves };
+  const state = await serverApi("/api/sync");
+  return {
+    sessions: state.sessions.map(mapSession),
+    solves: state.solves.map(mapSolve),
+  };
 }

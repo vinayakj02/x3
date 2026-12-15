@@ -2,6 +2,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import delete, select
+from sqlalchemy.engine import Row
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -14,12 +15,14 @@ from app.services.stats import adjusted_ms, compute_stats
 router = APIRouter(prefix="/api", tags=["solves"])
 
 
-def to_out(solve: Solve) -> dict:
+def to_out(solve: Solve | Row, *, session_client_id: str | None = None) -> dict:
+    if session_client_id is None:
+        session_client_id = solve.session_client_id or ""
     return {
         "id": solve.id,
         "client_id": solve.client_id or "",
         "session_id": solve.session_id,
-        "session_client_id": solve.session_client_id or "",
+        "session_client_id": session_client_id,
         "scramble": solve.scramble,
         "time_ms": solve.time_ms,
         "adjusted_ms": adjusted_ms(solve.time_ms, solve.penalty),
@@ -66,11 +69,12 @@ def list_solves(
 ) -> list[dict]:
     resolve_session(db, user, session_client_id)
     rows = db.execute(
-        select(Solve)
+        select(Solve, SessionRecord.client_id)
+        .join(SessionRecord, SessionRecord.id == Solve.session_id)
         .where(Solve.session_client_id == session_client_id)
         .order_by(Solve.id)
-    ).scalars().all()
-    return [to_out(r) for r in rows]
+    ).all()
+    return [to_out(solve, session_client_id=session_cid or "") for solve, session_cid in rows]
 
 
 @router.post("/solves", response_model=SolveOut, status_code=status.HTTP_201_CREATED)

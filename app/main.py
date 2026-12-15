@@ -6,6 +6,8 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import Receive, Scope, Send
 
 from app.auth import purge_expired_tokens
 from app.db import init_db
@@ -53,6 +55,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Cubetimer", lifespan=lifespan)
+
+
+class ApiGZipMiddleware(GZipMiddleware):
+    """Compress API payloads while leaving already-compressed static files alone."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
+            await super().__call__(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
+app.add_middleware(ApiGZipMiddleware, minimum_size=1024, compresslevel=3)
 
 
 @app.middleware("http")

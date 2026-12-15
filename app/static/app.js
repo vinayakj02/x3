@@ -1,4 +1,4 @@
-import { store, auth } from "./store.js?v=3";
+import { store, auth } from "./store.js?v=4";
 
 const state = {
   phase: "idle", // idle | armed | running | stopping
