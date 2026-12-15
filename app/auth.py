@@ -5,10 +5,11 @@ import time
 from urllib.parse import quote
 
 import httpx
-from fastapi import Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import delete, or_, select, update
+from sqlalchemy.orm import Session
 
-from app.db import SessionLocal
+from app.db import SessionLocal, get_db
 from app.db_models import AuthCode, AuthToken, User
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -218,22 +219,22 @@ def revoke_token(token: str) -> None:
 
 def get_current_user(
     authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
 ) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="not signed in")
     token = authorization.removeprefix("Bearer ").strip()
-    with SessionLocal() as db:
-        row = db.execute(
-            select(User.id, User.email, User.name, User.picture)
-            .join(AuthToken, AuthToken.user_id == User.id)
-            .where(
-                AuthToken.token == _hash_token(token),
-                or_(
-                    AuthToken.expires_at.is_(None),
-                    AuthToken.expires_at > _now_iso(),
-                ),
-            )
-        ).first()
+    row = db.execute(
+        select(User.id, User.email, User.name, User.picture)
+        .join(AuthToken, AuthToken.user_id == User.id)
+        .where(
+            AuthToken.token == _hash_token(token),
+            or_(
+                AuthToken.expires_at.is_(None),
+                AuthToken.expires_at > _now_iso(),
+            ),
+        )
+    ).first()
     if row is None:
         raise HTTPException(status_code=401, detail="invalid token")
     return {

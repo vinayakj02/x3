@@ -7,6 +7,23 @@ let mode = "local"; // "local" | "server"
 let token = "";
 let user = null;
 let flushBlocked = false;
+let localCache;
+let pendingCache;
+let localWriteScheduled = false;
+let localWriteHandle = null;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key === LOCAL_KEY) localCache = undefined;
+    if (event.key === null || event.key === PENDING_KEY) pendingCache = undefined;
+  });
+  window.addEventListener("pagehide", flushLocalPersistence);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushLocalPersistence();
+    });
+  }
+}
 
 function setReady() {
   try {
@@ -28,33 +45,72 @@ function adjustedMs(time_ms, penalty) {
 /* ---------------- local persistence ---------------- */
 
 function loadLocal() {
+  if (localCache !== undefined) return localCache;
   try {
-    return JSON.parse(localStorage.getItem(LOCAL_KEY)) || {};
+    localCache = JSON.parse(localStorage.getItem(LOCAL_KEY)) || {};
   } catch (err) {
-    return {};
+    localCache = {};
   }
+  return localCache;
 }
 
-function saveLocal(d) {
+function flushLocalPersistence() {
+  if (!localWriteScheduled && localCache === undefined) return;
+  if (localWriteHandle !== null) {
+    if (typeof window !== "undefined" && window.cancelIdleCallback) {
+      window.cancelIdleCallback(localWriteHandle);
+    } else {
+      clearTimeout(localWriteHandle);
+    }
+  }
+  localWriteScheduled = false;
+  localWriteHandle = null;
   try {
-    localStorage.setItem(LOCAL_KEY, JSON.stringify(d));
+    if (localCache !== undefined) {
+      localStorage.setItem(LOCAL_KEY, JSON.stringify(localCache));
+    }
   } catch (err) {
     /* ignore quota errors */
   }
 }
 
-/* ---------------- pending write queue ---------------- */
-
-function loadPending() {
-  try {
-    const ops = JSON.parse(localStorage.getItem(PENDING_KEY));
-    return Array.isArray(ops) ? ops : [];
-  } catch (err) {
-    return [];
+function scheduleLocalPersistence() {
+  if (localWriteScheduled) return;
+  localWriteScheduled = true;
+  if (typeof window !== "undefined" && window.requestIdleCallback) {
+    localWriteHandle = window.requestIdleCallback(() => {
+      localWriteHandle = null;
+      flushLocalPersistence();
+    }, { timeout: 1000 });
+  } else {
+    localWriteHandle = setTimeout(() => {
+      localWriteHandle = null;
+      flushLocalPersistence();
+    }, 0);
   }
 }
 
+function saveLocal(d, { immediate = false } = {}) {
+  localCache = d;
+  if (immediate) flushLocalPersistence();
+  else scheduleLocalPersistence();
+}
+
+/* ---------------- pending write queue ---------------- */
+
+function loadPending() {
+  if (pendingCache !== undefined) return pendingCache;
+  try {
+    const ops = JSON.parse(localStorage.getItem(PENDING_KEY));
+    pendingCache = Array.isArray(ops) ? ops : [];
+  } catch (err) {
+    pendingCache = [];
+  }
+  return pendingCache;
+}
+
 function savePending(ops) {
+  pendingCache = ops;
   try {
     localStorage.setItem(PENDING_KEY, JSON.stringify(ops));
   } catch (err) {
@@ -395,7 +451,17 @@ const server = {
       .filter((s) => !deletedSessions.has(s.id));
   },
   async createSession({ name, event }) {
-    return mapSession(await serverApi("/api/sessions", { method: "POST", body: JSON.stringify({ name, event }) }));
+    const session = mapSession(await serverApi("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({ name, event }),
+    }));
+    const d = loadLocal();
+    d.sessions = d.sessions || [];
+    const index = d.sessions.findIndex((row) => row.id === session.id);
+    if (index === -1) d.sessions.push(session);
+    else d.sessions[index] = session;
+    saveLocal(d);
+    return session;
   },
   async renameSession(id, name) {
     const d = loadLocal();
@@ -649,6 +715,9 @@ export const store = {
   onSync(cb) {
     syncListeners.add(cb);
   },
+  flushLocal() {
+    flushLocalPersistence();
+  },
   solveActivity() {
     const d = loadLocal();
     const map = {};
@@ -852,6 +921,7 @@ export const auth = {
   },
   async signOut() {
     if (mode !== "server") return;
+    flushLocalPersistence();
     try {
       await flushOnce();
     } catch (err) {
@@ -860,6 +930,7 @@ export const auth = {
     try {
       const d = await loadServerState();
       saveLocal(reconcileServerState(d.sessions, d.solves));
+      flushLocalPersistence();
     } catch (err) {
       /* keep local as-is */
     }

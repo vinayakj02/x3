@@ -24,22 +24,22 @@
     aurora: { name: "Aurora", colors: ["#34d399", "#6ee7b7", "#67e8f9", "#a5b4fc"], spawn: "aurora", count: 90, life: 140, gravity: -0.005 },
   };
 
-  const SHIP_IMGS = [];
-  for (const src of ["assets/star_warsSpaceship.png", "assets/star_wars_fighter.png"]) {
-    const im = new Image();
-    im.src = src;
-    SHIP_IMGS.push(im);
-  }
-  const ALIEN_IMGS = [];
-  for (const src of ["assets/alien_runner.png", "assets/alien_baby.png"]) {
-    const im = new Image();
-    im.src = src;
-    ALIEN_IMGS.push(im);
+  const IMAGE_SETS = new Map();
+  function loadImages(paths) {
+    const key = paths.join("|");
+    if (!IMAGE_SETS.has(key)) {
+      IMAGE_SETS.set(key, paths.map((src) => {
+        const image = new Image();
+        image.src = src;
+        return image;
+      }));
+    }
+    return IMAGE_SETS.get(key);
   }
 
   const THEME_CELEBRATIONS = {
-    "star-wars": { name: "Star Wars", spawn: "ships", imgs: SHIP_IMGS, colors: ["#00e5ff", "#ffe81f", "#3dff6e"], count: 20, speed: 0.45 },
-    "alien": { name: "Alien", spawn: "ships", imgs: ALIEN_IMGS, colors: ["#7cfc00", "#66ff99", "#ffb000"], count: 20, speed: 0.4 },
+    "star-wars": { name: "Star Wars", spawn: "ships", imgPaths: ["assets/star_warsSpaceship.png", "assets/star_wars_fighter.png"], colors: ["#00e5ff", "#ffe81f", "#3dff6e"], count: 20, speed: 0.45 },
+    "alien": { name: "Alien", spawn: "ships", imgPaths: ["assets/alien_runner.png", "assets/alien_baby.png"], colors: ["#7cfc00", "#66ff99", "#ffb000"], count: 20, speed: 0.4 },
     "the-matrix": { name: "Matrix", spawn: "matrixRain", colors: ["#00ff41", "#00e05f", "#d8ffd8"], count: 70 },
   };
 
@@ -69,6 +69,14 @@
       #celebration-banner .banner-records .r-value{font-size:1.35rem;font-weight:700;color:#fff;}
       #celebration-banner .banner-dismiss{margin-top:.7rem;font-family:'Space Mono',monospace;font-size:.62rem;letter-spacing:.2em;text-transform:uppercase;color:#9aa3b4;cursor:pointer;border:none;background:none;padding:0;}
       #celebration-banner .banner-dismiss:hover{color:#fff;}
+      #celebration-overlay.compact-record{inset:1rem 1rem auto auto;display:block;padding:0;}
+      #celebration-banner.compact-record{width:min(13rem,calc(100vw - 2rem));padding:.55rem .7rem .45rem;text-align:left;border-radius:8px;backdrop-filter:blur(8px);animation:compact-record-in .18s ease-out;}
+      #celebration-banner.compact-record .banner-title{font-size:.56rem;letter-spacing:.12em;margin-bottom:.18rem;}
+      #celebration-banner.compact-record .banner-records div{margin:.08rem 0;}
+      #celebration-banner.compact-record .banner-records .r-label{font-size:.62rem;letter-spacing:.08em;}
+      #celebration-banner.compact-record .banner-records .r-value{font-size:.9rem;}
+      #celebration-banner.compact-record .banner-dismiss{margin-top:.25rem;font-size:.52rem;letter-spacing:.1em;}
+      @keyframes compact-record-in{from{opacity:0;transform:translateY(-4px);}to{opacity:1;transform:none;}}
       @keyframes celebrate-in{from{opacity:0;transform:translateY(-14px) scale(.9);}to{opacity:1;transform:none;}}
     `;
     document.head.appendChild(style);
@@ -91,6 +99,13 @@
     let themeId = "";
     try { themeId = localStorage.getItem("x3.theme") || ""; } catch (e) { /* ignore */ }
     if (THEME_CELEBRATIONS[themeId]) cfg = Object.assign({}, cfg, THEME_CELEBRATIONS[themeId]);
+    const compactRecord = themeId === "star-wars";
+    if (cfg.imgPaths) {
+      cfg.imgs = loadImages(cfg.imgPaths);
+      if (!cfg.imgs.some((image) => image.complete && image.naturalWidth)) {
+        cfg = Object.assign({}, cfg, { spawn: "fallRect", count: 70 });
+      }
+    }
 
     let canvas = document.getElementById("celebration-canvas");
     let overlay = document.getElementById("celebration-overlay");
@@ -112,7 +127,12 @@
 
     const instrument = document.querySelector(".instrument");
     const anchored = !!instrument && window.innerWidth >= 860;
-    if (anchored) {
+    if (compactRecord) {
+      canvas.remove();
+      overlay.classList.add("compact-record");
+      banner.classList.add("compact-record");
+      overlay.appendChild(banner);
+    } else if (anchored) {
       overlay.style.display = "none";
       instrument.appendChild(banner);
       Object.assign(banner.style, {
@@ -133,6 +153,11 @@
       window.removeEventListener("resize", resize);
     };
     banner.querySelector(".banner-dismiss").addEventListener("click", removeAll);
+
+    if (compactRecord) {
+      window.setTimeout(removeAll, 3200);
+      return;
+    }
 
     const ctx = canvas.getContext("2d");
     let W, H;
@@ -155,8 +180,9 @@
       if (cfg.spawn === "ships") {
         if (ships.length < 8 && Math.random() < 0.4) {
           const fromLeft = Math.random() < 0.5;
-          const imgs = cfg.imgs || SHIP_IMGS;
+          const imgs = cfg.imgs || [];
           const img = imgs[Math.random() < 0.55 ? 0 : 1];
+          if (!img || !img.complete || !img.naturalWidth) return;
           const scale = (0.26 + Math.random() * 0.16) * (window.devicePixelRatio > 1 ? 0.8 : 1);
           const spd = cfg.speed ?? 0.45;
           ships.push({

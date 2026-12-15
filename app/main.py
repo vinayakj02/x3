@@ -1,6 +1,7 @@
 import os
 import re
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -40,34 +41,98 @@ CONTENT_SECURITY_POLICY = (
 )
 
 
-def render_index() -> str:
+def configure_telemetry(app: FastAPI):
+    console = os.environ.get("X3_OTEL_CONSOLE") == "1"
+    traces_enabled = console or any(
+        os.environ.get(name)
+        for name in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    )
+    metrics_enabled = console or any(
+        os.environ.get(name)
+        for name in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+    )
+    if not traces_enabled and not metrics_enabled:
+        return None
+
+    from opentelemetry import metrics, trace
+    from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import (
+        ConsoleMetricExporter,
+        PeriodicExportingMetricReader,
+    )
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+
+    resource = Resource.create({"service.name": "x3-api"})
+    tracer_provider = None
+    meter_provider = None
+    if traces_enabled:
+        span_exporter = ConsoleSpanExporter() if console else OTLPSpanExporter()
+        tracer_provider = TracerProvider(resource=resource)
+        tracer_provider.add_span_processor(BatchSpanProcessor(span_exporter))
+        trace.set_tracer_provider(tracer_provider)
+    if metrics_enabled:
+        metric_exporter = ConsoleMetricExporter() if console else OTLPMetricExporter()
+        metric_reader = PeriodicExportingMetricReader(metric_exporter)
+        meter_provider = MeterProvider(resource=resource, metric_readers=[metric_reader])
+        metrics.set_meter_provider(meter_provider)
+    # OAuth callback query strings carry one-time codes; keep that route out of spans.
+    FastAPIInstrumentor.instrument_app(app, excluded_urls=r"/api/auth/callback")
+    return tracer_provider, meter_provider
+
+
+@lru_cache(maxsize=2)
+def _render_index(dev_mode: bool) -> str:
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    if os.environ.get("X3_DEV") != "1":
+    if not dev_mode:
         html = DEV_ONLY_RE.sub("", html)
     return html
+
+
+def render_index() -> str:
+    return _render_index(os.environ.get("X3_DEV") == "1")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     purge_expired_tokens()
-    yield
+    try:
+        yield
+    finally:
+        if telemetry_providers:
+            tracer_provider, meter_provider = telemetry_providers
+            if tracer_provider:
+                tracer_provider.shutdown()
+            if meter_provider:
+                meter_provider.shutdown()
 
 
 app = FastAPI(title="Cubetimer", lifespan=lifespan)
+telemetry_providers = configure_telemetry(app)
 
 
-class ApiGZipMiddleware(GZipMiddleware):
-    """Compress API payloads while leaving already-compressed static files alone."""
+class SmartGZipMiddleware(GZipMiddleware):
+    """Compress API and text assets while skipping pre-compressed static files."""
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
+        path = scope.get("path", "")
+        compressible = (
+            path in {"/", "/index.html"}
+            or path.startswith("/api/")
+            or path.endswith((".html", ".css", ".js", ".svg", ".json"))
+        )
+        if scope["type"] == "http" and compressible:
             await super().__call__(scope, receive, send)
         else:
             await self.app(scope, receive, send)
 
 
-app.add_middleware(ApiGZipMiddleware, minimum_size=1024, compresslevel=3)
+app.add_middleware(SmartGZipMiddleware, minimum_size=1024, compresslevel=3)
 
 
 @app.middleware("http")

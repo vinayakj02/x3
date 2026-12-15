@@ -1,4 +1,4 @@
-import { store, auth } from "./store.js?v=4";
+import { store, auth } from "./store.js?v=5";
 
 const state = {
   phase: "idle", // idle | armed | running | stopping
@@ -352,12 +352,23 @@ function fitScramble() {
   const cap = (sz) => {
     s.style.maxHeight = `${maxLines * sz * 1.55}px`;
   };
-  let size = max;
-  cap(size);
-  while (size > min && s.scrollHeight > s.clientHeight + 1) {
-    size -= 0.5;
+  const fits = (size) => {
     s.style.fontSize = `${size}px`;
     cap(size);
+    return s.scrollHeight <= s.clientHeight + 1;
+  };
+  if (!fits(max)) {
+    let low = min;
+    let high = max;
+    while (high - low > 0.5) {
+      const mid = Math.round(((low + high) / 2) * 2) / 2;
+      if (fits(mid)) low = mid;
+      else high = mid;
+    }
+    fits(low);
+  } else {
+    s.style.fontSize = "";
+    cap(max);
   }
   s.title = s.textContent;
 }
@@ -869,11 +880,11 @@ function applyScramble(moves) {
   fitScramble();
 }
 
-async function generateScramble() {
-  const fallback = generateFallbackScramble();
+async function generateScramble(eventId = state.event) {
+  const fallback = generateFallbackScramble(eventId);
   try {
     const mod = await import("https://cdn.cubing.net/v0/js/cubing/scramble");
-    const scramble = await mod.randomScrambleForEvent(state.event);
+    const scramble = await mod.randomScrambleForEvent(eventId);
     return scramble.toString();
   } catch (err) {
     return fallback;
@@ -884,8 +895,9 @@ let scramblePrefetch = 0;
 
 async function prefetchScramble() {
   const gen = ++scramblePrefetch;
-  const moves = await generateScramble();
-  if (gen === scramblePrefetch && moves) {
+  const eventId = state.event;
+  const moves = await generateScramble(eventId);
+  if (gen === scramblePrefetch && eventId === state.event && moves) {
     state.pendingScramble = moves;
   }
 }
@@ -899,6 +911,7 @@ function applyNextScramble(moves) {
 }
 
 function nextScramble() {
+  const displayRequest = ++displayScrambleRequest;
   el.penaltyBar.hidden = true;
   const ready = state.pendingScramble;
   state.pendingScramble = null;
@@ -908,13 +921,23 @@ function nextScramble() {
   }
   const fallback = generateFallbackScramble();
   applyNextScramble(fallback);
-  generateScramble().then((moves) => {
-    if (moves && moves !== fallback) {
-      state.scrambleList[state.scrambleIndex] = moves;
+  const displayedIndex = state.scrambleIndex;
+  const eventId = state.event;
+  generateScramble(eventId).then((moves) => {
+    if (
+      moves && moves !== fallback &&
+      displayRequest === displayScrambleRequest &&
+      eventId === state.event &&
+      state.scrambleIndex === displayedIndex &&
+      state.scrambleList[displayedIndex] === fallback
+    ) {
+      state.scrambleList[displayedIndex] = moves;
       applyScramble(moves);
     }
   });
 }
+
+let displayScrambleRequest = 0;
 
 function prevScramble() {
   if (state.scrambleIndex > 0) {
@@ -947,8 +970,10 @@ function mostRecentlyActive(sessions, activity) {
 }
 
 async function loadSessionsForEvent() {
+  const eventId = state.event;
   const all = await store.listSessions();
-  state.sessions = all.filter((s) => s.event === state.event);
+  if (eventId !== state.event) return;
+  state.sessions = all.filter((s) => s.event === eventId);
   if (state.sessions.length === 0) {
     const created = await store.createSession({ name: "Session 1", event: state.event });
     state.sessions = [created];
@@ -1071,13 +1096,16 @@ async function switchEvent(id) {
 }
 
 async function loadSession(id) {
+  const requestId = ++sessionLoadRequest;
   state.sessionId = id;
   try {
     localStorage.setItem(SESSION_KEY, String(id));
   } catch (err) {
     /* ignore */
   }
-  state.solves = await store.listSolves(id);
+  const solves = await store.listSolves(id);
+  if (requestId !== sessionLoadRequest || state.sessionId !== id) return;
+  state.solves = solves;
   const active = state.sessions.find((s) => s.id === id);
   if (active) active.solve_count = state.solves.length;
   state.rollups = buildRollups(state.solves);
@@ -1086,6 +1114,90 @@ async function loadSession(id) {
   renderSolves();
   renderSparkline();
   renderSessionList();
+}
+
+let sessionLoadRequest = 0;
+let serverRefreshPending = false;
+let serverRefreshInFlight = false;
+
+function sameSessions(left, right) {
+  return left.length === right.length && left.every((session, index) => {
+    const other = right[index];
+    return session.id === other.id && session.name === other.name &&
+      session.event === other.event && session.created_at === other.created_at &&
+      session.solve_count === other.solve_count;
+  });
+}
+
+function sameSolves(left, right) {
+  return left.length === right.length && left.every((solve, index) => {
+    const other = right[index];
+    return solve.id === other.id && solve.session_id === other.session_id &&
+      solve.scramble === other.scramble && solve.time_ms === other.time_ms &&
+      solve.adjusted_ms === other.adjusted_ms && solve.penalty === other.penalty &&
+      solve.solved_at === other.solved_at;
+  });
+}
+
+async function refreshServerState() {
+  const eventId = state.event;
+  const allSessions = await store.listSessions();
+  if (state.phase !== "idle" || state.event !== eventId) {
+    serverRefreshPending = true;
+    return;
+  }
+  const sessions = allSessions.filter((session) => session.event === eventId);
+  if (!sessions.length) {
+    state.sessions = sessions;
+    await loadSessionsForEvent();
+    return;
+  }
+
+  let targetId = state.sessionId;
+  if (!sessions.some((session) => session.id === targetId)) {
+    let saved = null;
+    try { saved = localStorage.getItem(SESSION_KEY); } catch (err) { /* ignore */ }
+    targetId = sessions.find((session) => session.id === saved)?.id ||
+      mostRecentlyActive(sessions, store.solveActivity())?.id ||
+      newestSession(sessions)?.id || sessions[0].id;
+  }
+  const solves = await store.listSolves(targetId);
+  if (state.phase !== "idle" || state.event !== eventId) {
+    serverRefreshPending = true;
+    return;
+  }
+  const active = sessions.find((session) => session.id === targetId);
+  if (active) active.solve_count = solves.length;
+  const sessionsChanged = !sameSessions(state.sessions, sessions);
+  const sessionChanged = targetId !== state.sessionId;
+  const solvesChanged = sessionChanged || !sameSolves(state.solves, solves);
+  state.sessions = sessions;
+  if (solvesChanged) {
+    state.sessionId = targetId;
+    state.solves = solves;
+    state.rollups = buildRollups(solves);
+    try { localStorage.setItem(SESSION_KEY, String(targetId)); } catch (err) { /* ignore */ }
+    renderStats(computeSession());
+    renderSolves();
+    renderSparkline();
+  }
+  if (sessionsChanged || solvesChanged) renderSessionList();
+}
+
+function refreshServerStateWhenIdle() {
+  if (!auth.isSignedIn()) return;
+  if (state.phase !== "idle" || serverRefreshInFlight) {
+    serverRefreshPending = true;
+    return;
+  }
+  serverRefreshPending = false;
+  serverRefreshInFlight = true;
+  refreshServerState().catch(() => {
+    /* keep the cached state if the background refresh fails */
+  }).finally(() => {
+    serverRefreshInFlight = false;
+    if (serverRefreshPending && state.phase === "idle") refreshServerStateWhenIdle();
+  });
 }
 
 async function createSession() {
@@ -1100,37 +1212,74 @@ async function createSession() {
 
 /* ---------- rolling averages (csTimer-style) ---------- */
 
-function rolling(solves, n, trim) {
-  if (solves.length < n) return null;
-  const win = solves.slice(-n);
-  const dnf = win.filter((s) => s.penalty === "DNF").length;
+function rolling(solves, n, trim, end = solves.length) {
+  if (end < n) return null;
+  const start = end - n;
+  let dnf = 0;
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  for (let i = start; i < end; i++) {
+    const solve = solves[i];
+    if (solve.penalty === "DNF") dnf++;
+    else {
+      const value = solve.adjusted_ms;
+      sum += value;
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+  }
   const dnfLimit = trim ? 2 : 1;
   if (dnf >= dnfLimit) return "DNF";
-  let vals = win
-    .filter((s) => s.penalty !== "DNF")
-    .map((s) => s.adjusted_ms)
-    .sort((a, b) => a - b);
-  if (trim) vals = dnf === 1 ? vals.slice(1) : vals.slice(1, -1);
-  return vals.reduce((a, b) => a + b, 0) / vals.length;
+  if (!trim) return sum / (n - dnf);
+  return dnf === 1 ? (sum - min) / (n - 2) : (sum - min - max) / (n - 2);
 }
 
 function buildRollups(solves) {
-  return solves.map((_, end) => {
-    const w = solves.slice(0, end + 1);
+  return solves.map((_, index) => {
+    const end = index + 1;
     return {
-      mo3: rolling(w, 3, false),
-      ao5: rolling(w, 5, true),
-      ao12: rolling(w, 12, true),
-      ao100: rolling(w, 100, true),
+      mo3: rolling(solves, 3, false, end),
+      ao5: rolling(solves, 5, true, end),
+      ao12: rolling(solves, 12, true, end),
+      ao100: rolling(solves, 100, true, end),
     };
   });
 }
 
+function recomputeRollupsFrom(fromIndex, limit = 100) {
+  const end = Math.min(state.solves.length, fromIndex + limit);
+  for (let index = fromIndex; index < end; index++) {
+    const endIndex = index + 1;
+    state.rollups[index] = {
+      mo3: rolling(state.solves, 3, false, endIndex),
+      ao5: rolling(state.solves, 5, true, endIndex),
+      ao12: rolling(state.solves, 12, true, endIndex),
+      ao100: rolling(state.solves, 100, true, endIndex),
+    };
+  }
+  state.rollups.length = state.solves.length;
+}
+
+function appendSolveToSession(solve) {
+  state.solves.push(solve);
+  const end = state.solves.length;
+  state.rollups.push({
+    mo3: rolling(state.solves, 3, false, end),
+    ao5: rolling(state.solves, 5, true, end),
+    ao12: rolling(state.solves, 12, true, end),
+    ao100: rolling(state.solves, 100, true, end),
+  });
+  const active = state.sessions.find((session) => session.id === state.sessionId);
+  if (active) active.solve_count = end;
+}
+
 function computeSession() {
   const solves = state.solves;
-  const rollups = buildRollups(solves);
+  const rollups = state.rollups;
   const valid = solves.filter((s) => s.penalty !== "DNF");
   const vals = valid.map((s) => s.adjusted_ms);
+  const solveBounds = minMax(vals);
   const bestOf = (k) => {
     let best = null;
     for (const r of rollups) {
@@ -1144,7 +1293,7 @@ function computeSession() {
   return {
     count: solves.length,
     mean: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
-    bestTime: vals.length ? Math.min(...vals) : null,
+    bestTime: vals.length ? solveBounds.min : null,
     current: {
       time: solves.length ? solves[solves.length - 1] : null,
       mo3: last.mo3 ?? null,
@@ -1153,7 +1302,7 @@ function computeSession() {
       ao100: last.ao100 ?? null,
     },
     best: {
-      time: vals.length ? Math.min(...vals) : null,
+      time: vals.length ? solveBounds.min : null,
       mo3: bestOf("mo3"),
       ao5: bestOf("ao5"),
       ao12: bestOf("ao12"),
@@ -1167,6 +1316,16 @@ function fmtAvg(v) {
   if (v === null || v === undefined) return "—";
   if (v === "DNF") return "DNF";
   return formatTime(Math.round(v));
+}
+
+function minMax(values) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const value of values) {
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  return { min, max };
 }
 
 function fmtTimeMs(ms) {
@@ -1189,8 +1348,92 @@ function renderStats(session) {
   set(statEl.bestAo12, statEl.bestAo12, fmtAvg(session.best.ao12), session.best.ao12 === "DNF");
 }
 
+function historySummary() {
+  let bestMs = Infinity;
+  let secondBestMs = Infinity;
+  let validCount = 0;
+  for (const solve of state.solves) {
+    if (solve.penalty === "DNF") continue;
+    validCount++;
+    if (solve.adjusted_ms < bestMs) {
+      secondBestMs = bestMs;
+      bestMs = solve.adjusted_ms;
+    } else if (solve.adjusted_ms < secondBestMs) {
+      secondBestMs = solve.adjusted_ms;
+    }
+  }
+  const bestFor = (key) => {
+    let best = Infinity;
+    for (const row of state.rollups) {
+      const value = row[key];
+      if (value !== null && value !== "DNF" && value < best) best = value;
+    }
+    return best;
+  };
+  return { bestMs, secondBestMs, validCount, bestAo5: bestFor("ao5"), bestAo12: bestFor("ao12") };
+}
+
+function makeSolveRow(solve, chronIdx, summary) {
+  const li = document.createElement("li");
+  li.className = "solve-row";
+  li.tabIndex = 0;
+  li.title = "view solve";
+  li.dataset.solveId = solve.id;
+  if (solve.penalty !== "DNF" && solve.adjusted_ms === summary.bestMs) {
+    li.classList.add("solve-best");
+  }
+  const idx = document.createElement("span");
+  idx.className = "solve-index";
+  idx.textContent = String(chronIdx + 1);
+
+  const time = document.createElement("span");
+  time.className = `solve-time ${penaltyClass(solve.penalty)}`;
+  const timeText = document.createElement("span");
+  timeText.textContent = formatSolveTime(solve);
+  time.appendChild(timeText);
+  const otherBest = solve.adjusted_ms === summary.bestMs ? summary.secondBestMs : summary.bestMs;
+  if (summary.validCount > 1 && solve.penalty !== "DNF" && solve.adjusted_ms < otherBest) {
+    const fast = document.createElement("span");
+    fast.className = "solve-fast";
+    fast.textContent = "⚡";
+    fast.title = "suspiciously fast";
+    time.appendChild(fast);
+  }
+
+  const rollup = state.rollups[chronIdx] || {};
+  const cell = (value, best) => {
+    const span = document.createElement("span");
+    span.className = "solve-cell";
+    span.textContent = fmtAvg(value);
+    if (value === "DNF") span.classList.add("dnf");
+    if (best !== null && value !== "DNF" && value !== null && Math.round(value) === Math.round(best)) {
+      span.classList.add("best");
+    }
+    return span;
+  };
+  li.append(idx, time, cell(rollup.ao5, summary.bestAo5), cell(rollup.ao12, summary.bestAo12));
+  return li;
+}
+
+function ensureSolveListDelegation() {
+  if (el.solveList.dataset.delegated === "1") return;
+  el.solveList.dataset.delegated = "1";
+  el.solveList.addEventListener("click", (event) => {
+    const row = event.target.closest("li[data-solve-id]");
+    if (row) openModal(row.dataset.solveId);
+  });
+  el.solveList.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const row = event.target.closest("li[data-solve-id]");
+    if (!row) return;
+    event.preventDefault();
+    openModal(row.dataset.solveId);
+  });
+}
+
 function renderSolves() {
-  el.solveList.innerHTML = "";
+  ensureSolveListDelegation();
+  el.solveList.replaceChildren();
   if (state.solves.length === 0) {
     const li = document.createElement("li");
     li.className = "empty-state";
@@ -1210,65 +1453,75 @@ function renderSolves() {
     }
     return;
   }
-  const rollups = state.rollups;
-  const bestMs = Math.min(
-    ...state.solves.map((s) => (s.penalty === "DNF" ? Infinity : s.adjusted_ms))
+  const summary = historySummary();
+  const fragment = document.createDocumentFragment();
+  for (let i = state.solves.length - 1; i >= 0; i--) {
+    fragment.appendChild(makeSolveRow(state.solves[i], i, state.solves.length, summary));
+  }
+  el.solveList.appendChild(fragment);
+}
+
+function appendSolveToHistory(solve) {
+  if (state.solves.length === 1) {
+    renderSolves();
+    return;
+  }
+  const summary = historySummary();
+  const row = makeSolveRow(solve, state.solves.length - 1, summary);
+  el.solveList.prepend(row);
+  updateHistoryDecorations(summary);
+}
+
+function updateHistoryDecorations(summary) {
+  const byId = new Map(state.solves.map((item, index) => [item.id, { item, index }]));
+  for (const existing of el.solveList.querySelectorAll("li[data-solve-id]")) {
+    const entry = byId.get(existing.dataset.solveId);
+    if (!entry) continue;
+    const { item, index: chronIdx } = entry;
+    const indexCell = existing.querySelector(".solve-index");
+    if (indexCell) indexCell.textContent = String(chronIdx + 1);
+    existing.classList.toggle("solve-best", item.penalty !== "DNF" && item.adjusted_ms === summary.bestMs);
+    const otherBest = item.adjusted_ms === summary.bestMs ? summary.secondBestMs : summary.bestMs;
+    let icon = existing.querySelector(".solve-fast");
+    const isFast = summary.validCount > 1 && item.penalty !== "DNF" && item.adjusted_ms < otherBest;
+    if (isFast && !icon) {
+      icon = document.createElement("span");
+      icon.className = "solve-fast";
+      icon.textContent = "⚡";
+      icon.title = "suspiciously fast";
+      existing.querySelector(".solve-time")?.appendChild(icon);
+    } else if (!isFast && icon) icon.remove();
+    const rollup = state.rollups[chronIdx];
+    const ao5 = existing.children[2];
+    const ao12 = existing.children[3];
+    ao5?.classList.toggle("best", summary.bestAo5 !== Infinity && rollup?.ao5 !== null && rollup?.ao5 !== "DNF" && Math.round(rollup?.ao5) === Math.round(summary.bestAo5));
+    ao12?.classList.toggle("best", summary.bestAo12 !== Infinity && rollup?.ao12 !== null && rollup?.ao12 !== "DNF" && Math.round(rollup?.ao12) === Math.round(summary.bestAo12));
+  }
+}
+
+function refreshSolveHistory(fromIndex = 0, removedId = null) {
+  if (state.solves.length === 0) {
+    renderSolves();
+    return;
+  }
+  const summary = historySummary();
+  const rowsById = new Map(
+    [...el.solveList.querySelectorAll("li[data-solve-id]")].map((row) => [row.dataset.solveId, row])
   );
-  const bestAo5 = Math.min(
-    ...rollups.map((r) => (r.ao5 === "DNF" || r.ao5 === null ? Infinity : r.ao5))
-  );
-  const bestAo12 = Math.min(
-    ...rollups.map((r) => (r.ao12 === "DNF" || r.ao12 === null ? Infinity : r.ao12))
-  );
-  [...state.solves].reverse().forEach((solve, i) => {
-    const chronIdx = state.solves.length - 1 - i;
-    const li = document.createElement("li");
-    li.className = "solve-row";
-    li.tabIndex = 0;
-    li.title = "view solve";
-    if (solve.penalty !== "DNF" && solve.adjusted_ms === bestMs) {
-      li.classList.add("solve-best");
-    }
-    li.addEventListener("click", () => openModal(solve.id));
-    li.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        openModal(solve.id);
-      }
-    });
-
-    const idx = document.createElement("span");
-    idx.className = "solve-index";
-    idx.textContent = String(state.solves.length - i);
-
-    const time = document.createElement("span");
-    time.className = `solve-time ${penaltyClass(solve.penalty)}`;
-    const timeText = document.createElement("span");
-    timeText.textContent = formatSolveTime(solve);
-    time.appendChild(timeText);
-    if (isAbnormalFastSolve(solve)) {
-      const fast = document.createElement("span");
-      fast.className = "solve-fast";
-      fast.textContent = "⚡";
-      fast.title = "suspiciously fast";
-      time.appendChild(fast);
-    }
-
-    const r = rollups[chronIdx];
-    const mk = (v, best) => {
-      const cell = document.createElement("span");
-      cell.className = "solve-cell";
-      cell.textContent = fmtAvg(v);
-      if (v === "DNF") cell.classList.add("dnf");
-      if (best !== null && v !== "DNF" && v !== null && Math.round(v) === Math.round(best)) {
-        cell.classList.add("best");
-      }
-      return cell;
-    };
-
-    li.append(idx, time, mk(r.ao5, bestAo5), mk(r.ao12, bestAo12));
-    el.solveList.appendChild(li);
-  });
+  if (removedId) rowsById.get(removedId)?.remove();
+  const indexes = new Map(state.solves.map((solve, index) => [solve.id, index]));
+  for (const [id, row] of rowsById) {
+    if (!indexes.has(id)) row.remove();
+  }
+  const affectedEnd = Math.min(state.solves.length, fromIndex + 100);
+  for (let index = fromIndex; index < affectedEnd; index++) {
+    const solve = state.solves[index];
+    const oldRow = rowsById.get(solve.id);
+    const updated = makeSolveRow(solve, index, summary);
+    if (oldRow) oldRow.replaceWith(updated);
+    else if (index === state.solves.length - 1) el.solveList.prepend(updated);
+  }
+  updateHistoryDecorations(summary);
 }
 
 let sparkDots = null;
@@ -1286,16 +1539,15 @@ function renderSparkSwarm(values, nonNull) {
   const dots = ensureSparkDots();
   dots.innerHTML = "";
   el.sparklinePath.setAttribute("d", "");
-  const min = Math.min(...nonNull);
-  const max = Math.max(...nonNull);
+  const { min, max } = minMax(nonNull);
   const range = max - min || 1;
   const W = 320;
   const H = 44;
   const pad = 4;
   const x = (i) => pad + (i / (values.length - 1)) * (W - pad * 2);
   const y = (v) => pad + (1 - (v - min) / range) * (H - pad * 2);
-  const bestVal = Math.min(...nonNull);
-  const worstVal = Math.max(...nonNull);
+  const bestVal = min;
+  const worstVal = max;
   const ns = "http://www.w3.org/2000/svg";
   values.forEach((v, i) => {
     if (v === null) {
@@ -1354,8 +1606,7 @@ function renderSparkline() {
     return;
   }
   dots.innerHTML = "";
-  const min = Math.min(...nonNull);
-  const max = Math.max(...nonNull);
+  const { min, max } = minMax(nonNull);
   const range = max - min || 1;
   const W = 320;
   const H = 44;
@@ -1375,8 +1626,8 @@ function renderSparkline() {
   });
   el.sparklinePath.setAttribute("d", d);
 
-  const bestVal = Math.min(...nonNull);
-  const worstVal = Math.max(...nonNull);
+  const bestVal = min;
+  const worstVal = max;
   const bestIdx = values.indexOf(bestVal);
   const worstIdx = values.lastIndexOf(worstVal);
   el.sparklineBest.setAttribute("cx", x(bestIdx));
@@ -1390,6 +1641,7 @@ function findSolve(id) {
 }
 
 async function patchPenalty(solve, penalty) {
+  const solveIndex = state.solves.findIndex((item) => item.id === solve.id);
   const next = solve.penalty === penalty ? "NONE" : penalty;
   const updated = await store.patchSolve(solve.id, next);
   updateSyncBadge();
@@ -1398,14 +1650,27 @@ async function patchPenalty(solve, penalty) {
     found.penalty = updated.penalty;
     found.adjusted_ms = updated.adjusted_ms;
   }
-  await loadSession(state.sessionId);
+  recomputeRollupsFrom(Math.max(0, solveIndex));
+  renderStats(computeSession());
+  refreshSolveHistory(Math.max(0, solveIndex));
+  renderSparkline();
+  renderSessionList();
 }
 
 async function deleteSolve(target) {
   const id = target.id || target;
+  const solveIndex = state.solves.findIndex((solve) => solve.id === id);
   await store.deleteSolve(id);
   updateSyncBadge();
-  await loadSession(state.sessionId);
+  state.solves = state.solves.filter((solve) => solve.id !== id);
+  state.rollups.splice(Math.max(0, solveIndex), 1);
+  recomputeRollupsFrom(Math.max(0, solveIndex));
+  const active = state.sessions.find((session) => session.id === state.sessionId);
+  if (active) active.solve_count = state.solves.length;
+  renderStats(computeSession());
+  refreshSolveHistory(Math.max(0, solveIndex), id);
+  renderSparkline();
+  renderSessionList();
 }
 
 /* ---------- modal ---------- */
@@ -1518,7 +1783,14 @@ async function onClearSession() {
   updateSyncBadge();
   state.lastSolveId = null;
   el.penaltyBar.hidden = true;
-  await loadSession(state.sessionId);
+  state.solves = [];
+  state.rollups = [];
+  const active = state.sessions.find((item) => item.id === state.sessionId);
+  if (active) active.solve_count = 0;
+  renderStats(computeSession());
+  renderSolves();
+  renderSparkline();
+  renderSessionList();
 }
 
 async function onDeleteSession() {
@@ -1726,6 +1998,7 @@ function phase(next) {
     setHint("press to stop");
   } else {
     setHint(IDLE_HINT);
+    if (serverRefreshPending) queueMicrotask(refreshServerStateWhenIdle);
   }
 }
 
@@ -1782,7 +2055,7 @@ async function stopRun(penalty = "NONE") {
   if (state.phase !== "running") return;
   cancelAnimationFrame(state.raf);
   const elapsed = state.elapsedMs;
-  const beforeBests = penalty === "DNF" ? null : sessionBests(state.solves);
+  const beforeBests = penalty === "DNF" ? null : sessionBests(state.solves, state.rollups);
   phase("stopping");
   animateTick();
   el.readout.textContent = formatTime(elapsed, 3);
@@ -1793,6 +2066,7 @@ async function stopRun(penalty = "NONE") {
       time_ms: Math.max(1, Math.round(elapsed)),
       penalty,
     });
+    appendSolveToSession(saved);
     nextScramble();
     updateSyncBadge();
     if (penalty === "DNF") {
@@ -1802,9 +2076,12 @@ async function stopRun(penalty = "NONE") {
       el.instrument.classList.add("flash-ok");
       setTimeout(() => el.instrument.classList.remove("flash-ok"), 260);
     }
-    await loadSession(state.sessionId);
+    renderStats(computeSession());
+    appendSolveToHistory(saved);
+    renderSparkline();
+    renderSessionList();
     if (beforeBests) {
-      const afterBests = sessionBests(state.solves);
+      const afterBests = sessionBests(state.solves, state.rollups);
       const records = [];
       for (const k of ["time", "mo3", "ao5", "ao12", "ao100"]) {
         const a = afterBests[k];
@@ -1907,8 +2184,14 @@ function initRecordCard() {
   }
 }
 
-function sessionBests(solves) {  const valid = solves.filter((s) => s.penalty !== "DNF").map((s) => s.adjusted_ms);
-  const rollups = buildRollups(solves);
+function sessionBests(solves, existingRollups = null) {
+  let bestTime = null;
+  for (const solve of solves) {
+    if (solve.penalty !== "DNF" && (bestTime === null || solve.adjusted_ms < bestTime)) {
+      bestTime = solve.adjusted_ms;
+    }
+  }
+  const rollups = existingRollups || buildRollups(solves);
   const bestRoll = (k) => {
     let best = null;
     for (const r of rollups) {
@@ -1919,7 +2202,7 @@ function sessionBests(solves) {  const valid = solves.filter((s) => s.penalty !=
     return best;
   };
   return {
-    time: valid.length ? Math.min(...valid) : null,
+    time: bestTime,
     mo3: bestRoll("mo3"),
     ao5: bestRoll("ao5"),
     ao12: bestRoll("ao12"),
@@ -1941,11 +2224,14 @@ function isAbnormalSolve(solveId) {
 
 function isAbnormalFastSolve(solve) {
   if (!solve || solve.penalty === "DNF") return false;
-  const others = state.solves
-    .filter((s) => s.penalty !== "DNF" && s.id !== solve.id)
-    .map((s) => s.adjusted_ms);
-  if (others.length < 1) return false;
-  return solve.adjusted_ms < Math.min(...others);
+  let otherBest = Infinity;
+  let count = 0;
+  for (const other of state.solves) {
+    if (other.penalty === "DNF" || other.id === solve.id) continue;
+    count++;
+    if (other.adjusted_ms < otherBest) otherBest = other.adjusted_ms;
+  }
+  return count > 0 && solve.adjusted_ms < otherBest;
 }
 
 function confirmUnusualSolve(solveId) {
@@ -1955,7 +2241,7 @@ function confirmUnusualSolve(solveId) {
     .map((s) => s.adjusted_ms);
   const mean = valid.reduce((a, b) => a + b, 0) / valid.length;
   const fast = isAbnormalFastSolve(solve);
-  const best = valid.length ? Math.min(...valid) : null;
+  const best = valid.length ? minMax(valid).min : null;
   el.confirmTime.textContent = formatSolveTime(solve);
   el.confirmTime.className = "modal-time";
   el.confirmText.textContent =
@@ -2414,7 +2700,6 @@ async function init() {
   } catch (err) {
     /* ignore */
   }
-  await auth.init();
   try {
     await resumeActiveSession();
   } catch (err) {
@@ -2440,7 +2725,21 @@ async function init() {
   applyEventScale();
   renderEventList();
   await loadSessionsForEvent();
-  await nextScramble();
+  nextScramble();
+  auth.init().then(async () => {
+    renderAuth();
+    updateSyncBadge();
+    if (auth.isSignedIn()) {
+      try {
+        refreshServerStateWhenIdle();
+      } catch (err) {
+        /* keep the local timer ready if the background refresh fails */
+      }
+    }
+  }).catch(() => {
+    renderAuth();
+    updateSyncBadge();
+  });
 }
 
 function setAvatar(container, src) {

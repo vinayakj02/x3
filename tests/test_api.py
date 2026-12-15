@@ -77,6 +77,18 @@ def test_api_no_store(client):
     assert r.headers["cache-control"] == "no-store"
 
 
+def test_static_text_assets_compress_and_pngs_skip_gzip(client):
+    headers = {"Accept-Encoding": "gzip"}
+    script = client.get("/app.js?v=78", headers=headers)
+    assert script.status_code == 200
+    assert script.headers.get("content-encoding") == "gzip"
+
+    image = client.get("/assets/alien_baby.png", headers=headers)
+    assert image.status_code == 200
+    assert image.headers.get("content-type", "").startswith("image/png")
+    assert image.headers.get("content-encoding") != "gzip"
+
+
 def test_state_cookie_secure_when_https(client, monkeypatch):
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-id")
     monkeypatch.setenv("BASE_URL", "https://x3.example.com")

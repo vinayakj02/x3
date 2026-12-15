@@ -8,7 +8,7 @@ RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /src
-COPY requirements.txt .
+COPY requirements.txt requirements-otel.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     # pip/setuptools are build-time only; nothing imports them at runtime.
     && rm -rf /opt/venv/lib/python3.12/site-packages/pip* \
